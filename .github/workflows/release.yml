@@ -107,6 +107,8 @@ jobs:
       # package it travels in.
       - name: Debian package
         run: |
+          sed -i 's/\r$//' packaging/linux/deb-scripts/postinst
+          chmod +x packaging/linux/deb-scripts/postinst
           cargo install cargo-deb --locked
           version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
           printf 'favnyr (%s-1) unstable; urgency=medium\n\n  * Favnyr %s.\n\n -- %s  %s\n' \
@@ -133,10 +135,26 @@ jobs:
       - name: Build
         run: cargo build --release --bin favnyr --locked
 
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc packaging\windows\favnyr.iss
+
       - uses: actions/upload-artifact@v6
         with:
           name: favnyr-windows-x86_64
           path: target/release/favnyr.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: favnyr-windows-setup
+          path: dist/favnyr-windows-x86_64-setup.exe
           if-no-files-found: error
 
   # Nothing is compiled here. The RPM is built from the binary the Linux job
@@ -220,6 +238,7 @@ jobs:
           mkdir -p dist
           cp artifacts/favnyr-linux-x86_64/favnyr-linux-x86_64.tar.gz dist/
           cp artifacts/favnyr-windows-x86_64/favnyr.exe dist/favnyr-windows-x86_64.exe
+          cp artifacts/favnyr-windows-setup/favnyr-windows-x86_64-setup.exe dist/
           cp artifacts/favnyr-deb/*.deb dist/
           cp artifacts/favnyr-rpm/*.rpm dist/
           ls -l dist
@@ -240,6 +259,7 @@ jobs:
           subject-path: |
             dist/favnyr-linux-x86_64.tar.gz
             dist/favnyr-windows-x86_64.exe
+            dist/favnyr-windows-x86_64-setup.exe
             dist/*.deb
             dist/*.rpm
 
@@ -253,6 +273,7 @@ jobs:
             --generate-notes \
             dist/favnyr-linux-x86_64.tar.gz \
             dist/favnyr-windows-x86_64.exe \
+            dist/favnyr-windows-x86_64-setup.exe \
             dist/*.deb \
             dist/*.rpm
 

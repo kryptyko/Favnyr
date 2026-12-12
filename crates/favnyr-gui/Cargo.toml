@@ -140,6 +140,7 @@ default)."""
 # has to be built where it will be installed: a library floor read on a newer
 # distribution would be wrong for an older one.
 depends = "$auto"
+maintainer-scripts = "../../packaging/linux/deb-scripts"
 # Each one widens what Favnyr can do without being needed to start it: video
 # and PDF thumbnails, then the archive recipes. The alternative covers the
 # 7-Zip package being renamed between releases.
@@ -190,5 +191,26 @@ assets = [
 # dependency, since Favnyr is a complete file manager without it, but stated
 # all the same: enabling the setting on a system without the portal would
 # otherwise fail with nothing to explain why.
+post_install_script = """
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if [ -n "${SUDO_USER:-}" ] && command -v xdg-mime >/dev/null 2>&1; then
+    su - "$SUDO_USER" -c 'xdg-mime default favnyr.desktop inode/directory' >/dev/null 2>&1 || true
+fi
+mkdir -p /etc/xdg
+if [ -f /etc/xdg/mimeapps.list ]; then
+    if grep -q '^inode/directory=' /etc/xdg/mimeapps.list; then
+        sed -i 's|^inode/directory=.*|inode/directory=favnyr.desktop;|' /etc/xdg/mimeapps.list
+    elif grep -q '^\\[Default Applications\\]' /etc/xdg/mimeapps.list; then
+        sed -i '/^\\[Default Applications\\]/a inode/directory=favnyr.desktop;' /etc/xdg/mimeapps.list
+    else
+        printf '\\n[Default Applications]\\ninode/directory=favnyr.desktop;\\n' >> /etc/xdg/mimeapps.list
+    fi
+else
+    printf '[Default Applications]\\ninode/directory=favnyr.desktop;\\n' > /etc/xdg/mimeapps.list
+fi
+"""
+
 [package.metadata.generate-rpm.recommends]
 xdg-desktop-portal = "*"

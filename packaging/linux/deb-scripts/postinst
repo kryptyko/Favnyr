@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+
+if [ -n "${SUDO_USER:-}" ] && command -v xdg-mime >/dev/null 2>&1; then
+    su - "$SUDO_USER" -c 'xdg-mime default favnyr.desktop inode/directory' >/dev/null 2>&1 || true
+fi
+
+mkdir -p /etc/xdg
+if [ -f /etc/xdg/mimeapps.list ]; then
+    if grep -q '^inode/directory=' /etc/xdg/mimeapps.list; then
+        sed -i 's|^inode/directory=.*|inode/directory=favnyr.desktop;|' /etc/xdg/mimeapps.list
+    elif grep -q '^\[Default Applications\]' /etc/xdg/mimeapps.list; then
+        sed -i '/^\[Default Applications\]/a inode/directory=favnyr.desktop;' /etc/xdg/mimeapps.list
+    else
+        printf '\n[Default Applications]\ninode/directory=favnyr.desktop;\n' >> /etc/xdg/mimeapps.list
+    fi
+else
+    printf '[Default Applications]\ninode/directory=favnyr.desktop;\n' > /etc/xdg/mimeapps.list
+fi
