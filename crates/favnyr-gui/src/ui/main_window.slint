@@ -1,5 +1,7 @@
 import { DragFeedback } from "drag_feedback.slint";
 import { FavoriteNameDialog, FavoriteSaveDialog, FavoriteContainerDialog } from "favorite_dialogs.slint";
+import { SftpConnectDialog } from "sftp_dialog.slint";
+import { TerminalPane } from "terminal_pane.slint";
 import { SidebarStack } from "sidebar_stack.slint";
 import { PathEditMenu, PathSuggestions } from "path_bar.slint";
 // Favnyr's main window and multi-view management.
@@ -2224,6 +2226,32 @@ export component MainWindow inherits Window {
     in-out property <bool> fav-name-focus-armed: false;
     callback fav-name-check(string);
     callback fav-name-confirm();
+    // Modal popup for SFTP connection / authentication.
+    in-out property <bool> sftp-dialog-open: false;
+    in-out property <string> sftp-host: "";
+    in-out property <string> sftp-port: "22";
+    in-out property <string> sftp-user: "";
+    in-out property <string> sftp-password: "";
+    in-out property <string> sftp-key-path: "";
+    in-out property <string> sftp-remote-path: "/";
+    in-out property <string> sftp-error: "";
+    in-out property <bool> sftp-busy: false;
+    in-out property <bool> sftp-focus-armed: false;
+    callback sftp-connect-requested();
+    // Integrated bottom terminal panel.
+    in-out property <bool> iterm-open: false;
+    in-out property <length> iterm-height: 220px;
+    in-out property <[string]> iterm-lines: [];
+    in-out property <int> iterm-cursor-row: 0;
+    in-out property <int> iterm-cursor-col: 0;
+    in-out property <bool> iterm-alive: false;
+    in-out property <bool> iterm-focus-armed: false;
+    callback toggle-integrated-terminal();
+    callback open-integrated-terminal();
+    callback terminal-key-input(KeyEvent) -> bool;
+    callback terminal-resized(int, int);
+    callback terminal-cd-active();
+    callback terminal-restart();
     // Drag indicators (set by the bridge during the move).
     in-out property <bool> fav-drag-active: false;
     in-out property <int> fav-drag-target-index: -1;
@@ -2525,6 +2553,7 @@ export component MainWindow inherits Window {
             if (id == "copy") { root.action-copy(); return; }
             if (id == "properties") { root.action-properties(); return; }
             if (id == "terminal") { root.action-open-terminal(); return; }
+            if (id == "integrated-terminal") { root.toggle-integrated-terminal(); return; }
             if (id == "tab-close") {
                 root.tab-closed(root.tab-bars[root.active-panel-idx].active);
                 return;
@@ -2589,6 +2618,7 @@ export component MainWindow inherits Window {
         if (id == "new-folder") { root.create-kind = 0; root.create-name = ""; root.create-target = ""; root.create-popup-open = root.search-root-action-allowed(); return; }
         if (id == "new-file") { root.create-kind = 1; root.create-name = ""; root.create-target = ""; root.create-popup-open = root.search-root-action-allowed(); return; }
         if (id == "terminal") { root.action-open-terminal(); return; }
+        if (id == "integrated-terminal") { root.toggle-integrated-terminal(); return; }
         if (id == "properties") { root.action-properties(); return; }
         // Display options
         if (id == "toggle-hidden") { root.toggle-show-hidden(root.active-panel-idx); return; }
@@ -3280,9 +3310,12 @@ export component MainWindow inherits Window {
             // size), splitters are overlays on the seams.
             // This bypasses Slint's layout engine (a source of
             // "Recursion detected" cycles on repeaters).
-            panels-container := Rectangle {
+            VerticalLayout {
                 horizontal-stretch: 1;
-                clip: true;
+                spacing: 0px;
+                panels-container := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
                 // Groove: slightly recessed background so the tiles
                 // (panels) stand out in the gap that separates them.
                 background: Tokens.trough;
@@ -3902,6 +3935,23 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+                if root.iterm-open : TerminalPane {
+                    lines: root.iterm-lines;
+                    cursor-row: root.iterm-cursor-row;
+                    cursor-col: root.iterm-cursor-col;
+                    alive: root.iterm-alive;
+                    pane-height <=> root.iterm-height;
+                    focus-armed <=> root.iterm-focus-armed;
+                    key-input(event) => { return root.terminal-key-input(event); }
+                    resized(cols, rows) => { root.terminal-resized(cols, rows); }
+                    cd-active-requested => { root.terminal-cd-active(); }
+                    restart-requested => { root.terminal-restart(); }
+                    close-requested => {
+                        root.iterm-open = false;
+                        key-scope.focus();
+                    }
+                }
+            }
             } // closes the HorizontalLayout (sidebar + panels)
         }
 
@@ -3929,7 +3979,7 @@ export component MainWindow inherits Window {
             // "Open as administrator" and "Open in new tab" take the same
             // slot under opposite conditions — exactly one of them shows, so
             // they belong to the base and add nothing.
-            height: (root.ctx-on-empty ? 194px : 350px
+            height: (root.ctx-on-empty ? 220px : 376px
                     + (root.ctx-can-reveal-result ? 26px : 0px)
                     + (root.ctx-selection-is-dir ? 0px : 26px)          // Open with
                     + ((root.ctx-selection-single && root.ctx-selection-is-dir) ? 26px : 0px)
@@ -4025,6 +4075,7 @@ export component MainWindow inherits Window {
                     hovered(h) => { root.folder-reveal-parent-hover = h; }
                 }
                 MenuItem { nav-level: root.ctx-full-nav-level; label: Strings.ctx-open-terminal; shortcut: root.menu-shortcuts.terminal; clicked => { root.ctx-close(); root.action-open-terminal(); } }
+                MenuItem { nav-level: root.ctx-full-nav-level; label: "Integrated terminal"; shortcut: "Ctrl+`"; clicked => { root.ctx-close(); root.open-integrated-terminal(); } }
                 for term in root.ctx-terminal-entries : MenuItem {
                     nav-level: root.ctx-full-nav-level;
                     label: term.label;
@@ -4147,6 +4198,7 @@ export component MainWindow inherits Window {
                 MenuItem { nav-level: root.ctx-empty-nav-level; label: Strings.ctx-paste; shortcut: root.menu-shortcuts.paste; clicked => { root.ctx-close(); root.action-paste(); } }
                 MenuItem { nav-level: root.ctx-empty-nav-level; label: Strings.ctx-open-parent; clicked => { root.ctx-close(); root.action-open-parent(); } }
                 MenuItem { nav-level: root.ctx-empty-nav-level; label: Strings.ctx-open-terminal; shortcut: root.menu-shortcuts.terminal; clicked => { root.ctx-close(); root.action-open-terminal(); } }
+                MenuItem { nav-level: root.ctx-empty-nav-level; label: "Integrated terminal"; shortcut: "Ctrl+`"; clicked => { root.ctx-close(); root.open-integrated-terminal(); } }
                 for term in root.ctx-terminal-entries : MenuItem {
                     nav-level: root.ctx-empty-nav-level;
                     label: term.label;
@@ -5536,6 +5588,30 @@ export component MainWindow inherits Window {
             fav-name-check(t) => { root.fav-name-check(t); }
             fav-name-confirm => { root.fav-name-confirm(); }
             cancelled => { root.fav-name-open = false; }
+        }
+
+        // ===== Modal popup for SFTP connection & credentials =====
+        if root.sftp-dialog-open : ModalBackdrop { }
+        if root.sftp-dialog-open : SftpConnectDialog {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            host <=> root.sftp-host;
+            port <=> root.sftp-port;
+            user <=> root.sftp-user;
+            password <=> root.sftp-password;
+            key-path <=> root.sftp-key-path;
+            remote-path <=> root.sftp-remote-path;
+            error-text: root.sftp-error;
+            busy: root.sftp-busy;
+            focus-armed <=> root.sftp-focus-armed;
+            exit-warning-open: root.exit-warning-open;
+            connect-requested => { root.sftp-connect-requested(); }
+            cancelled => {
+                if (!root.sftp-busy) {
+                    root.sftp-dialog-open = false;
+                    root.sftp-password = "";
+                }
+            }
         }
 
         // ===== "Save as favorite" popup =====

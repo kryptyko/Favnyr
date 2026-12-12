@@ -85,6 +85,7 @@ mod app_picker;
 mod archive;
 mod bulk_rename;
 mod folder_stats;
+mod integrated_terminal;
 mod preview;
 mod properties;
 mod recovery;
@@ -1175,6 +1176,8 @@ pub struct AppState {
     /// always compute `native scale x user factor`. `0.0` means unknown.
     ui_base_scale: Rc<Cell<f32>>,
     window_placement: Rc<crate::window_placement::State>,
+    sftp: Arc<favnyr_sftp::SftpManager>,
+    integrated_terminal: Rc<integrated_terminal::State>,
 }
 
 /// Maximum number of panels. Splits are "unlimited" by design;
@@ -1317,6 +1320,8 @@ impl AppState {
             shell_scanned: Rc::new(Cell::new(false)),
             ui_base_scale: Rc::new(Cell::new(0.0)),
             window_placement: Rc::new(crate::window_placement::State::default()),
+            sftp: Arc::new(favnyr_sftp::SftpManager::new().expect("SFTP runtime init")),
+            integrated_terminal: Rc::new(integrated_terminal::State::default()),
         }
     }
 
@@ -1416,6 +1421,8 @@ impl AppState {
             shell_scanned: Rc::new(Cell::new(false)),
             ui_base_scale: Rc::new(Cell::new(0.0)),
             window_placement: Rc::new(crate::window_placement::State::default()),
+            sftp: Arc::new(favnyr_sftp::SftpManager::new().expect("SFTP runtime init")),
+            integrated_terminal: Rc::new(integrated_terminal::State::default()),
         };
         // A single read at startup: subsequent live comparisons are
         // entirely in memory.
@@ -3496,6 +3503,23 @@ pub fn install(window: &MainWindow, state: AppState) {
             // the view says so and offers the desktop, which does know how to
             // reach it. Tested before expansion, since none of the shorthands
             // below applies to one.
+            if favnyr_sftp::is_sftp_uri(path.as_str()) {
+                if path.as_str().trim().eq_ignore_ascii_case("sftp://") {
+                    open_sftp_dialog(&w, None);
+                } else if let Some(loc) = favnyr_sftp::parse_sftp_uri(path.as_str()) {
+                    let sftp_path = PathBuf::from(loc.to_uri());
+                    load_directory(&w, &st, &sftp_path, true);
+                } else {
+                    warn!(path = %path, "URL bar: invalid SFTP URI");
+                    let lang = st.config.borrow().language;
+                    notice(
+                        &w,
+                        i18n::tr(lang, "fav_toast_missing"),
+                        NoticeKind::FavMissing,
+                    );
+                }
+                return;
+            }
             if let Some(scheme) = favnyr_core::address::foreign_uri_scheme(path.as_str()) {
                 info!(scheme, "address offered to the desktop instead of browsed");
                 show_foreign_uri(&w, &st, path.as_str());
@@ -3558,6 +3582,83 @@ pub fn install(window: &MainWindow, state: AppState) {
                     notice(&w, i18n::tr(lang, "op_reason_system"), NoticeKind::Error);
                 }
             }
+        });
+    }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_sftp_connect_requested(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let host = w.get_sftp_host().trim().to_string();
+            if host.is_empty() {
+                return;
+            }
+            let port = w
+                .get_sftp_port()
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .unwrap_or(22);
+            let user_raw = w.get_sftp_user().trim().to_string();
+            let user = if user_raw.is_empty() {
+                favnyr_sftp::SftpManager::default_username()
+            } else {
+                user_raw
+            };
+            let password = w.get_sftp_password().to_string();
+            let key_raw = w.get_sftp_key_path().trim().to_string();
+            let remote_path = {
+                let raw = w.get_sftp_remote_path().trim().to_string();
+                if raw.is_empty() {
+                    "/".to_string()
+                } else {
+                    favnyr_sftp::uri::normalize_remote_path(&raw)
+                }
+            };
+            let auth = if !key_raw.is_empty() {
+                let expanded = rfs::expand_typed_path(&key_raw);
+                favnyr_sftp::SftpAuth::PrivateKey {
+                    path: expanded,
+                    passphrase: (!password.is_empty()).then_some(password),
+                }
+            } else if !password.is_empty() {
+                favnyr_sftp::SftpAuth::Password(password)
+            } else {
+                favnyr_sftp::SftpAuth::Auto
+            };
+            let key = favnyr_sftp::SftpServerKey {
+                user: user.clone(),
+                host: host.clone(),
+                port,
+            };
+            let target_loc = favnyr_sftp::SftpLocation {
+                user: Some(user),
+                host,
+                port,
+                path: remote_path,
+            };
+            w.set_sftp_busy(true);
+            w.set_sftp_error(SharedString::new());
+            let sftp = Arc::clone(&st.sftp);
+            let weak_ui = weak.clone();
+            std::thread::spawn(move || {
+                let res = sftp.connect(&key, auth);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak_ui.upgrade() else { return };
+                    w.set_sftp_busy(false);
+                    match res {
+                        Ok(()) => {
+                            w.set_sftp_dialog_open(false);
+                            w.set_sftp_password(SharedString::new());
+                            w.invoke_navigate_to(target_loc.to_uri().into());
+                        }
+                        Err(err) => {
+                            w.set_sftp_error(err.to_string().into());
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -4448,6 +4549,7 @@ pub fn install(window: &MainWindow, state: AppState) {
         });
     }
     terminals::install(window, &state);
+    integrated_terminal::connect(window, &state);
 
     // ext: Copy path / Copy name -----
     {
@@ -5202,6 +5304,29 @@ pub fn install(window: &MainWindow, state: AppState) {
             if new.is_empty() || new == old {
                 return;
             }
+            if let Some(raw) = from.to_str()
+                && let Some(from_loc) = favnyr_sftp::parse_sftp_uri(raw)
+            {
+                let Some(parent_loc) = from_loc.parent() else {
+                    return;
+                };
+                let to_loc = parent_loc.join(&new);
+                let res = st.sftp.rename(&from_loc, &to_loc);
+                *st.rename_source.borrow_mut() = None;
+                match res {
+                    Ok(()) => {
+                        w.invoke_refresh_all();
+                        if st.with_tabs(TabBook::shows_listing) {
+                            focus_entry_by_name(&w, &st, &new);
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "SFTP rename failed");
+                        notice(&w, err.to_string(), NoticeKind::Error);
+                    }
+                }
+                return;
+            }
             // Final safeguard: never overwrite an existing item (the UI already
             // blocks this; this protects against a race / a programmatic call).
             if rename_name_status_now(&st, &from, &new) != RenameNameStatus::Valid {
@@ -5357,6 +5482,31 @@ pub fn install(window: &MainWindow, state: AppState) {
                 let name = name.trim().to_string();
                 let cur = st.current_path();
                 let lang = st.snapshot_config().language;
+                if let Some(raw) = cur.to_str()
+                    && let Some(cur_loc) = favnyr_sftp::parse_sftp_uri(raw)
+                {
+                    if kind != 0 || name.is_empty() {
+                        notice(
+                            &w,
+                            "SFTP currently supports creating folders",
+                            NoticeKind::Error,
+                        );
+                        return false;
+                    }
+                    let target_loc = cur_loc.join(&name);
+                    return match st.sftp.create_dir(&target_loc) {
+                        Ok(()) => {
+                            w.invoke_refresh_all();
+                            focus_entry_by_name(&w, &st, &name);
+                            true
+                        }
+                        Err(err) => {
+                            error!(error = %err, "SFTP create_dir failed");
+                            notice(&w, err.to_string(), NoticeKind::Error);
+                            false
+                        }
+                    };
+                }
                 let created = if kind == 2 {
                     create_shortcut_entry(&w, lang, &cur, &name, target.trim())
                 } else if kind == 3 {
@@ -10974,6 +11124,35 @@ fn run_default_opener(
 /// Opens ONE file (never a folder): the Favnyr default for its extension if
 /// there is one, otherwise the OS default.
 fn open_one_file_default(window: &MainWindow, state: &AppState, path: &PathBuf) {
+    if let Some(raw) = path.to_str()
+        && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+    {
+        let file_name = loc.file_name().unwrap_or("remote_file").to_string();
+        let temp_dir = std::env::temp_dir().join("favnyr-sftp");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let local_dest = temp_dir.join(file_name);
+        let sftp = Arc::clone(&state.sftp);
+        let weak = window.as_weak();
+        let lang = state.snapshot_config().language;
+        std::thread::spawn(move || {
+            let res = sftp.download_file(&loc, &local_dest, |_| {});
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                match res {
+                    Ok(_) => {
+                        if let Err(err) = actions::open_path(&local_dest) {
+                            error!(error = %err, path = %local_dest.display(), "open downloaded SFTP file failed");
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "SFTP download failed");
+                        notice(&w, i18n::tr(lang, "op_reason_system"), NoticeKind::Error);
+                    }
+                }
+            });
+        });
+        return;
+    }
     let ext = ext_of(path);
     // Bound BEFORE the branch, and it must stay that way. The `Ref` a scrutinee
     // produces lives for the WHOLE body of an `if let`, and running the opener
@@ -12161,12 +12340,17 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
                     return;
                 }
                 let cur = st.current_path();
-                // `Path::parent()`, or server root for a share root
-                // `\\HOST\share`, for which `Path::parent()` returns `None`.
-                let target = cur
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .or_else(|| rfs::unc_share_parent(&cur));
+                let target = if let Some(raw) = cur.to_str()
+                    && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+                {
+                    loc.parent().map(|p| PathBuf::from(p.to_uri()))
+                } else {
+                    // `Path::parent()`, or server root for a share root
+                    // `\\HOST\share`, for which `Path::parent()` returns `None`.
+                    cur.parent()
+                        .map(Path::to_path_buf)
+                        .or_else(|| rfs::unc_share_parent(&cur))
+                };
                 if let Some(target) = target {
                     load_directory(&w, &st, &target, true);
                     // We select there the folder we just left.
@@ -12222,6 +12406,30 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
 /// reach. The view keeps its folder: a tab holding anything but a path would
 /// leave its trail, its parent folder and its saved session describing a place
 /// that does not exist.
+fn open_sftp_dialog(window: &MainWindow, loc: Option<&favnyr_sftp::SftpLocation>) {
+    if let Some(loc) = loc {
+        window.set_sftp_host(loc.host.clone().into());
+        window.set_sftp_port(loc.port.to_string().into());
+        window.set_sftp_user(
+            loc.user
+                .clone()
+                .unwrap_or_else(favnyr_sftp::SftpManager::default_username)
+                .into(),
+        );
+        window.set_sftp_remote_path(loc.path.clone().into());
+    } else {
+        window.set_sftp_host(SharedString::new());
+        window.set_sftp_port("22".into());
+        window.set_sftp_user(favnyr_sftp::SftpManager::default_username().into());
+        window.set_sftp_remote_path("/".into());
+    }
+    window.set_sftp_password(SharedString::new());
+    window.set_sftp_error(SharedString::new());
+    window.set_sftp_busy(false);
+    window.set_sftp_dialog_open(true);
+    window.set_sftp_focus_armed(true);
+}
+
 fn show_foreign_uri(window: &MainWindow, state: &AppState, uri: &str) {
     window.set_foreign_uri(uri.into());
     window.set_foreign_uri_panel(*state.active_panel.borrow() as i32);
@@ -14530,7 +14738,10 @@ fn refresh_listing(window: &MainWindow, state: &AppState, path: &Path) {
     if search::refresh(window, state, path) {
         return;
     }
-    if favnyr_core::places::is_network_path(path) || rfs::is_unc_path(path) {
+    if favnyr_core::places::is_network_path(path)
+        || rfs::is_unc_path(path)
+        || favnyr_sftp::uri::is_sftp_path(path)
+    {
         let panel_idx = *state.active_panel.borrow();
         let name_filter = state.filter.borrow().clone();
         request_async_panel_listing(window, state, panel_idx, path, name_filter, true);
@@ -14642,16 +14853,32 @@ fn request_async_panel_listing(
     update_panels_ui(window, state);
 
     let queue = state.async_listings.clone();
+    let sftp = Arc::clone(&state.sftp);
     let weak = window.as_weak();
     std::thread::spawn(move || {
-        let mut listing = rfs::list_dir_counted(&path, show_hidden || manual_order);
-        if authenticate
-            && listing_denied(&listing)
-            && rfs::is_unc_path(&path)
-            && favnyr_core::places::net_connect_prompt(&net_connect_target(&path))
-        {
-            listing = rfs::list_dir_counted(&path, show_hidden || manual_order);
+        enum AsyncListingError {
+            Fs(favnyr_core::Error),
+            Sftp(favnyr_sftp::SftpError),
         }
+
+        let listing: Result<(Vec<Entry>, usize), AsyncListingError> = if let Some(raw) =
+            path.to_str()
+            && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+        {
+            sftp.list_dir(&loc, show_hidden || manual_order)
+                .map_err(AsyncListingError::Sftp)
+        } else {
+            let mut res = rfs::list_dir_counted(&path, show_hidden || manual_order);
+            if authenticate
+                && listing_denied(&res)
+                && rfs::is_unc_path(&path)
+                && favnyr_core::places::net_connect_prompt(&net_connect_target(&path))
+            {
+                res = rfs::list_dir_counted(&path, show_hidden || manual_order);
+            }
+            res.map_err(AsyncListingError::Fs)
+        };
+
         let result = match listing {
             Ok((mut entries, hidden)) => {
                 sort_entries(&mut entries, sort, group, sections);
@@ -14661,13 +14888,21 @@ fn request_async_panel_listing(
                 }
                 Ok((entries, hidden))
             }
-            Err(err) => {
+            Err(AsyncListingError::Fs(err)) => {
                 let denied = matches!(
                     &err,
                     favnyr_core::Error::Io(e)
                         if e.kind() == std::io::ErrorKind::PermissionDenied
                 );
                 error!(error = %err, path = %path.display(), "async network list_dir failed");
+                Err(denied)
+            }
+            Err(AsyncListingError::Sftp(err)) => {
+                let denied = matches!(
+                    &err,
+                    favnyr_sftp::SftpError::AuthRequired(_) | favnyr_sftp::SftpError::AuthFailed(_)
+                );
+                error!(error = %err, path = %path.display(), "async SFTP list_dir failed");
                 Err(denied)
             }
         };
@@ -14834,7 +15069,13 @@ fn apply_async_listing(window: &MainWindow, state: &AppState, delivery: AsyncLis
         pending_focus
     };
     if denied_notice {
-        show_notice(window, i18n::access_denied(delivery.lang));
+        if let Some(raw) = delivery.path.to_str()
+            && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+        {
+            open_sftp_dialog(window, Some(&loc));
+        } else {
+            show_notice(window, i18n::access_denied(delivery.lang));
+        }
     }
     if succeeded && delivery.recover_favorites {
         recovery::request_favorites(window, state);
@@ -18981,6 +19222,9 @@ fn name_contains_filter(name: &str, needle: &str) -> bool {
 
 /// Rows carry their own parent directory, including results from descendants.
 fn row_path(row: &FileRow) -> PathBuf {
+    if let Some(loc) = favnyr_sftp::parse_sftp_uri(row.path.as_str()) {
+        return PathBuf::from(loc.join(row.name.as_str()).to_uri());
+    }
     Path::new(row.path.as_str()).join(row.name.as_str())
 }
 

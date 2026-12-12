@@ -1,0 +1,154 @@
+// Modal dialog for connecting and authenticating to an SFTP server.
+import { VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button } from "widgets.slint";
+import { EditLineEdit } from "controls.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+
+export component SftpConnectDialog inherits Rectangle {
+    in-out property <string> host;
+    in-out property <string> port: "22";
+    in-out property <string> user;
+    in-out property <string> password;
+    in-out property <string> key-path;
+    in-out property <string> remote-path: "/";
+    in property <string> error-text;
+    in property <bool> busy;
+    in-out property <bool> focus-armed;
+    in property <bool> exit-warning-open;
+    callback connect-requested();
+    callback cancelled();
+
+    width: 460px;
+    height: root.error-text != "" ? 388px : 356px;
+    background: Theme.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    drop-shadow-offset-y: 6px;
+
+    Timer {
+        interval: 1ms;
+        running: root.focus-armed && !root.exit-warning-open;
+        triggered => {
+            if root.host == "" {
+                host-edit.focus();
+            } else if root.user == "" {
+                user-edit.focus();
+            } else {
+                pass-edit.focus();
+            }
+            root.focus-armed = false;
+        }
+    }
+
+    FocusScope {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if !root.exit-warning-open && event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalBox {
+            padding: 18px;
+            spacing: 10px;
+
+            Text {
+                text: "SFTP";
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.foreground;
+            }
+
+            HorizontalBox {
+                padding: 0px;
+                spacing: 8px;
+                host-edit := EditLineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Host (e.g. 192.168.1.10)";
+                    text <=> root.host;
+                    enabled: !root.busy;
+                    accepted => {
+                        if (!root.busy && root.host != "") { root.connect-requested(); }
+                    }
+                }
+                EditLineEdit {
+                    width: 78px;
+                    placeholder-text: "22";
+                    text <=> root.port;
+                    enabled: !root.busy;
+                    accepted => {
+                        if (!root.busy && root.host != "") { root.connect-requested(); }
+                    }
+                }
+            }
+
+            user-edit := EditLineEdit {
+                placeholder-text: "Username";
+                text <=> root.user;
+                enabled: !root.busy;
+                accepted => {
+                    if (!root.busy && root.host != "") { root.connect-requested(); }
+                }
+            }
+
+            pass-edit := EditLineEdit {
+                placeholder-text: "Password / key passphrase";
+                input-type: InputType.password;
+                text <=> root.password;
+                enabled: !root.busy;
+                accepted => {
+                    if (!root.busy && root.host != "") { root.connect-requested(); }
+                }
+            }
+
+            EditLineEdit {
+                placeholder-text: "Private key path (optional, e.g. ~/.ssh/id_ed25519)";
+                text <=> root.key-path;
+                enabled: !root.busy;
+                accepted => {
+                    if (!root.busy && root.host != "") { root.connect-requested(); }
+                }
+            }
+
+            EditLineEdit {
+                placeholder-text: "Remote path (e.g. /)";
+                text <=> root.remote-path;
+                enabled: !root.busy;
+                accepted => {
+                    if (!root.busy && root.host != "") { root.connect-requested(); }
+                }
+            }
+
+            if root.error-text != "" : Text {
+                text: root.error-text;
+                color: Tokens.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalBox {
+                padding: 0px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Strings.btn-cancel;
+                    enabled: !root.busy;
+                    clicked => { root.cancelled(); }
+                }
+                Button {
+                    text: root.busy ? "..." : "Connect";
+                    primary: true;
+                    enabled: !root.busy && root.host != "";
+                    clicked => { root.connect-requested(); }
+                }
+            }
+        }
+    }
+}

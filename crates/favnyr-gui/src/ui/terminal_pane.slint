@@ -1,0 +1,203 @@
+// Integrated PTY + VT100 terminal panel docked at the bottom of the workspace.
+import { HorizontalBox } from "std-widgets.slint";
+import { Theme, Tokens } from "theme.slint";
+
+export component TerminalPane inherits Rectangle {
+    in property <[string]> lines;
+    in property <int> cursor-row: 0;
+    in property <int> cursor-col: 0;
+    in property <bool> alive: true;
+    in-out property <length> pane-height: 220px;
+    in-out property <bool> focus-armed: false;
+
+    callback key-input(KeyEvent) -> bool;
+    callback resized(int, int);
+    callback cd-active-requested();
+    callback restart-requested();
+    callback close-requested();
+
+    height: root.pane-height;
+    background: Theme.background;
+    clip: true;
+
+    property <length> char-w: 7.8px;
+    property <length> line-h: 17px;
+
+    Timer {
+        interval: 1ms;
+        running: root.focus-armed;
+        triggered => {
+            term-focus.focus();
+            root.focus-armed = false;
+        }
+    }
+
+    function notify-grid-size() {
+        let cols = max(20, floor((term-viewport.width - 16px) / root.char-w));
+        let rows = max(5, floor((term-viewport.height - 12px) / root.line-h));
+        root.resized(cols, rows);
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top resize handle
+        Rectangle {
+            height: 5px;
+            background: resize-touch.has-hover || resize-touch.pressed
+                ? Theme.foreground.with-alpha(0.35)
+                : Tokens.hairline;
+            resize-touch := TouchArea {
+                mouse-cursor: row-resize;
+                property <length> drag-start-h;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        self.drag-start-h = root.pane-height;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        let dy = self.pressed-y - self.mouse-y;
+                        root.pane-height = clamp(self.drag-start-h + dy, 120px, 560px);
+                        root.notify-grid-size();
+                    }
+                }
+            }
+        }
+
+        // Compact header bar
+        Rectangle {
+            height: 28px;
+            background: Theme.toolbar;
+            HorizontalBox {
+                padding-left: 10px;
+                padding-right: 8px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                spacing: 8px;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: root.alive ? #4caf50 : Tokens.danger;
+                }
+
+                Text {
+                    text: root.alive ? "Terminal" : "Terminal (exited)";
+                    color: Theme.foreground;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                // Sync cwd button
+                Rectangle {
+                    width: 44px;
+                    height: 20px;
+                    border-radius: 4px;
+                    background: cd-touch.has-hover ? Theme.foreground.with-alpha(0.1) : transparent;
+                    Text {
+                        text: "cd";
+                        color: Theme.foreground.with-alpha(0.85);
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cd-touch := TouchArea {
+                        clicked => {
+                            term-focus.focus();
+                            root.cd-active-requested();
+                        }
+                    }
+                }
+
+                // Restart button
+                Rectangle {
+                    width: 56px;
+                    height: 20px;
+                    border-radius: 4px;
+                    background: restart-touch.has-hover ? Theme.foreground.with-alpha(0.1) : transparent;
+                    Text {
+                        text: "Restart";
+                        color: Theme.foreground.with-alpha(0.85);
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    restart-touch := TouchArea {
+                        clicked => {
+                            term-focus.focus();
+                            root.restart-requested();
+                        }
+                    }
+                }
+
+                // Close button
+                Rectangle {
+                    width: 22px;
+                    height: 20px;
+                    border-radius: 4px;
+                    background: close-touch.has-hover ? Tokens.danger.with-alpha(0.25) : transparent;
+                    Text {
+                        text: "×";
+                        color: Theme.foreground;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-touch := TouchArea {
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+        }
+
+        // Terminal viewport
+        term-viewport := Rectangle {
+            vertical-stretch: 1;
+            background: Theme.background;
+            clip: true;
+
+            changed width => { root.notify-grid-size(); }
+            changed height => { root.notify-grid-size(); }
+
+            term-focus := FocusScope {
+                width: 100%;
+                height: 100%;
+
+                key-pressed(event) => {
+                    return root.key-input(event) ? accept : reject;
+                }
+
+                TouchArea {
+                    clicked => { term-focus.focus(); }
+                }
+
+                // Cursor block
+                if term-focus.has-focus && root.alive : Rectangle {
+                    x: 8px + root.cursor-col * root.char-w;
+                    y: 6px + root.cursor-row * root.line-h;
+                    width: root.char-w;
+                    height: root.line-h;
+                    background: Theme.foreground.with-alpha(0.45);
+                }
+
+                for line[row_idx] in root.lines : Text {
+                    x: 8px;
+                    y: 6px + row_idx * root.line-h;
+                    width: parent.width - 16px;
+                    height: root.line-h;
+                    text: line;
+                    color: Theme.foreground;
+                    font-family: "Consolas";
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

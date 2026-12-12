@@ -16,6 +16,18 @@ use std::{
 ///   **root** (`\`) are merged into ONE `C:\` segment, without this we'd get
 ///   a "C:" segment (drive-relative, ambiguous) followed by an incorrect "/".
 pub(crate) fn breadcrumbs(path: &Path) -> Vec<Crumb> {
+    if let Some(raw) = path.to_str()
+        && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+    {
+        return loc
+            .breadcrumbs()
+            .into_iter()
+            .map(|(label, uri)| Crumb {
+                label: label.into(),
+                path: uri.into(),
+            })
+            .collect();
+    }
     use std::path::{Component, Prefix};
     // UNC server root `\\HOST`: `std::path` recognizes NO prefix there
     // (it requires `server\share`) → components = RootDir + Normal("HOST"), and the

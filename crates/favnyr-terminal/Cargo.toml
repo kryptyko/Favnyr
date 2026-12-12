@@ -1,0 +1,15 @@
+[package]
+name = "favnyr-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform PTY + VT100 terminal backend for Favnyr."
+publish = false
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+portable-pty = "0.9"
+vt100 = "0.18"

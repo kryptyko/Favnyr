@@ -308,6 +308,11 @@ pub const ACTIONS: &[ActionDef] = &[
         },
     },
     ActionDef {
+        id: "integrated-terminal",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+`",
+    },
+    ActionDef {
         id: "properties",
         group: ActionGroup::FileOps,
         default: "Alt+Enter",
