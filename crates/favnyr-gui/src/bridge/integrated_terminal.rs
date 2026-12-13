@@ -121,6 +121,11 @@ pub fn connect(window: &MainWindow, state: &AppState) {
 }
 
 fn open_or_focus(window: &MainWindow, state: &AppState, cd_to_active: bool) {
+    let active_sftp = state
+        .current_path()
+        .to_str()
+        .and_then(favnyr_sftp::parse_sftp_uri);
+
     let need_spawn = state
         .integrated_terminal
         .session
@@ -129,39 +134,108 @@ fn open_or_focus(window: &MainWindow, state: &AppState, cd_to_active: bool) {
         .is_none_or(|s| !s.is_alive());
 
     if need_spawn {
-        let cwd = local_active_dir(state);
         let cols = state.integrated_terminal.cols.get();
         let rows = state.integrated_terminal.rows.get();
         let weak = window.as_weak();
         let queued = Arc::clone(&state.integrated_terminal.refresh_queued);
 
-        let on_output: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if queued
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                let weak_ui = weak.clone();
-                let queued_ui = Arc::clone(&queued);
-                let _ = slint::invoke_from_event_loop(move || {
-                    queued_ui.store(false, Ordering::SeqCst);
-                    if let Some(w) = weak_ui.upgrade() {
-                        sync_screen_from_window(&w);
-                    }
-                });
-            }
-        });
+        let schedule_refresh = {
+            let weak_ui = weak.clone();
+            let queued_ui = Arc::clone(&queued);
+            Arc::new(move || {
+                if queued_ui
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let weak_inner = weak_ui.clone();
+                    let queued_inner = Arc::clone(&queued_ui);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        queued_inner.store(false, Ordering::SeqCst);
+                        if let Some(w) = weak_inner.upgrade() {
+                            sync_screen_from_window(&w);
+                        }
+                    });
+                }
+            })
+        };
 
-        match TerminalSession::spawn(cwd.as_deref(), cols, rows, on_output) {
-            Ok(session) => {
-                let arc = Arc::new(session);
-                *state.integrated_terminal.session.borrow_mut() = Some(Arc::clone(&arc));
-                register_active_session(&arc);
-                push_snapshot(window, &arc);
+        if let Some(loc) = active_sftp {
+            let key = loc.server_key(&favnyr_sftp::SftpManager::default_username());
+            let shell_cell: Arc<std::sync::Mutex<Option<favnyr_sftp::SshShellHandle>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let shell_write = Arc::clone(&shell_cell);
+            let shell_resize = Arc::clone(&shell_cell);
+
+            let session = Arc::new(TerminalSession::from_external(
+                cols,
+                rows,
+                Arc::new(move |bytes| {
+                    if let Ok(guard) = shell_write.lock()
+                        && let Some(h) = guard.as_ref()
+                    {
+                        h.write_bytes(bytes);
+                    }
+                }),
+                Arc::new(move |c, r| {
+                    if let Ok(guard) = shell_resize.lock()
+                        && let Some(h) = guard.as_ref()
+                    {
+                        h.resize(c, r);
+                    }
+                }),
+            ));
+
+            let session_out = Arc::clone(&session);
+            let refresh_out = Arc::clone(&schedule_refresh);
+            let session_close = Arc::clone(&session);
+            let refresh_close = Arc::clone(&schedule_refresh);
+
+            match state.sftp.open_ssh_shell(
+                &key,
+                cols,
+                rows,
+                Arc::new(move |bytes| {
+                    session_out.feed_output(bytes);
+                    refresh_out();
+                }),
+                Arc::new(move || {
+                    session_close.mark_exited();
+                    refresh_close();
+                }),
+            ) {
+                Ok(handle) => {
+                    if loc.path != "/" {
+                        let escaped = loc.path.replace('"', "\\\"");
+                        handle.write_bytes(format!("cd \"{escaped}\"\r").as_bytes());
+                    }
+                    if let Ok(mut guard) = shell_cell.lock() {
+                        *guard = Some(handle);
+                    }
+                    *state.integrated_terminal.session.borrow_mut() = Some(Arc::clone(&session));
+                    register_active_session(&session);
+                    push_snapshot(window, &session);
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to open SSH shell");
+                    notice(window, err.to_string(), NoticeKind::Error);
+                    return;
+                }
             }
-            Err(err) => {
-                error!(error = %err, "failed to spawn integrated terminal");
-                notice(window, err.to_string(), NoticeKind::Error);
-                return;
+        } else {
+            let cwd = local_active_dir(state);
+            let on_output: Arc<dyn Fn() + Send + Sync> = schedule_refresh;
+            match TerminalSession::spawn(cwd.as_deref(), cols, rows, on_output) {
+                Ok(session) => {
+                    let arc = Arc::new(session);
+                    *state.integrated_terminal.session.borrow_mut() = Some(Arc::clone(&arc));
+                    register_active_session(&arc);
+                    push_snapshot(window, &arc);
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to spawn integrated terminal");
+                    notice(window, err.to_string(), NoticeKind::Error);
+                    return;
+                }
             }
         }
     } else if cd_to_active

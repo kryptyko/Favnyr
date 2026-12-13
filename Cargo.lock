@@ -1605,6 +1605,7 @@ dependencies = [
  "mime",
  "notify",
  "open",
+ "serde_json",
  "slint",
  "slint-build",
  "toml 0.9.12+spec-1.1.0",

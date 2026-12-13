@@ -1593,13 +1593,90 @@ fn read_text(file: &Path) -> Found {
     let Some(decoded) = decode_text(&bytes, cut) else {
         return Found::Unsupported;
     };
-    let (text, lines, more) = excerpt(&decoded.text, MAX_TEXT_LINES);
+    let formatted = format_preview_text(file, &decoded.text, cut);
+    let (text, lines, more) = excerpt(&formatted, MAX_TEXT_LINES);
     Found::Text {
         text,
         lines,
         truncated: cut || more,
         encoding: decoded.encoding,
     }
+}
+
+fn format_preview_text(file: &Path, text: &str, truncated: bool) -> String {
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if ext == "json"
+        && !truncated
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Ok(pretty) = serde_json::to_string_pretty(&val)
+    {
+        return pretty;
+    }
+
+    if ext == "csv" || ext == "tsv" {
+        let sep = if ext == "tsv" { '\t' } else { ',' };
+        return format_delimited_table(text, sep);
+    }
+
+    text.to_string()
+}
+
+fn format_delimited_table(text: &str, sep: char) -> String {
+    let rows: Vec<Vec<String>> = text
+        .lines()
+        .take(200)
+        .map(|line| {
+            line.split(sep)
+                .map(|cell| cell.trim().to_string())
+                .collect()
+        })
+        .collect();
+    if rows.is_empty() {
+        return text.to_string();
+    }
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count <= 1 {
+        return text.to_string();
+    }
+    let mut widths = vec![0usize; col_count];
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.chars().count().min(36));
+        }
+    }
+    let mut out = String::new();
+    for (row_idx, row) in rows.iter().enumerate() {
+        for (col_idx, w) in widths.iter().enumerate() {
+            let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
+            let clipped: String = cell.chars().take(36).collect();
+            let pad = w.saturating_sub(clipped.chars().count());
+            out.push_str(&clipped);
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            if col_idx + 1 < col_count {
+                out.push_str(" │ ");
+            }
+        }
+        out.push('\n');
+        if row_idx == 0 {
+            for (col_idx, w) in widths.iter().enumerate() {
+                for _ in 0..*w {
+                    out.push('─');
+                }
+                if col_idx + 1 < col_count {
+                    out.push_str("─┼─");
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Applies what the workers found, on the interface thread.

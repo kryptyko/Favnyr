@@ -81,8 +81,31 @@ impl Handler for ClientHandler {
 }
 
 struct ActiveSession {
-    _handle: Handle<ClientHandler>,
+    handle: Handle<ClientHandler>,
     sftp: Arc<SftpSession>,
+}
+
+enum ShellCommand {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+}
+
+pub type ShellBytesCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+pub type ShellCloseCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Handle to an interactive SSH shell channel opened on an existing `russh` session.
+pub struct SshShellHandle {
+    tx: tokio::sync::mpsc::UnboundedSender<ShellCommand>,
+}
+
+impl SshShellHandle {
+    pub fn write_bytes(&self, data: &[u8]) {
+        let _ = self.tx.send(ShellCommand::Input(data.to_vec()));
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.tx.send(ShellCommand::Resize(cols, rows));
+    }
 }
 
 /// Thread-safe, synchronous facade over a Tokio runtime and pooled SFTP sessions.
@@ -310,6 +333,192 @@ impl SftpManager {
         let sftp = self.get_or_connect(&key)?;
         self.rt.block_on(remove_recursive(&sftp, &loc.path, is_dir))
     }
+
+    pub fn is_dir(&self, loc: &SftpLocation) -> Result<bool> {
+        let key = loc.server_key(&Self::default_username());
+        let sftp = self.get_or_connect(&key)?;
+        let meta = self
+            .rt
+            .block_on(sftp.metadata(&loc.path))
+            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+        Ok(meta.is_dir())
+    }
+
+    /// Recursively uploads a local directory to `loc`.
+    pub fn upload_dir(&self, local_src: &Path, loc: &SftpLocation) -> Result<u64> {
+        let key = loc.server_key(&Self::default_username());
+        let sftp = self.get_or_connect(&key)?;
+        self.rt
+            .block_on(upload_dir_recursive(&sftp, local_src, &loc.path))
+    }
+
+    /// Recursively downloads a remote directory to `local_dest`.
+    pub fn download_dir(&self, loc: &SftpLocation, local_dest: &Path) -> Result<u64> {
+        let key = loc.server_key(&Self::default_username());
+        let sftp = self.get_or_connect(&key)?;
+        self.rt
+            .block_on(download_dir_recursive(&sftp, &loc.path, local_dest))
+    }
+
+    /// Opens an interactive PTY shell on an active SSH session.
+    pub fn open_ssh_shell(
+        &self,
+        key: &SftpServerKey,
+        cols: u16,
+        rows: u16,
+        on_bytes: ShellBytesCallback,
+        on_close: ShellCloseCallback,
+    ) -> Result<SshShellHandle> {
+        let _ = self.get_or_connect(key)?;
+        let active = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+            .ok_or_else(|| SftpError::Connection("session unavailable".into()))?;
+
+        let mut channel = self
+            .rt
+            .block_on(active.handle.channel_open_session())
+            .map_err(|e| SftpError::Connection(e.to_string()))?;
+        self.rt
+            .block_on(channel.request_pty(
+                true,
+                "xterm-256color",
+                cols as u32,
+                rows as u32,
+                0,
+                0,
+                &[],
+            ))
+            .map_err(|e| SftpError::Connection(e.to_string()))?;
+        self.rt
+            .block_on(channel.request_shell(true))
+            .map_err(|e| SftpError::Connection(e.to_string()))?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShellCommand>();
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    cmd = rx.recv() => {
+                        match cmd {
+                            Some(ShellCommand::Input(data)) => {
+                                if channel.data(&data[..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(ShellCommand::Resize(c, r)) => {
+                                let _ = channel.window_change(c as u32, r as u32, 0, 0).await;
+                            }
+                            None => {
+                                let _ = channel.eof().await;
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                on_bytes(&data);
+                            }
+                            Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                on_bytes(&data);
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            on_close();
+        });
+
+        Ok(SshShellHandle { tx })
+    }
+}
+
+async fn upload_dir_recursive(
+    sftp: &SftpSession,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> Result<u64> {
+    let _ = sftp.create_dir(remote_dir).await;
+    let mut total = 0u64;
+    let mut entries = tokio::fs::read_dir(local_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let file_type = entry.file_type().await?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let remote_child = if remote_dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{remote_dir}/{name}")
+        };
+        if file_type.is_dir() {
+            total += Box::pin(upload_dir_recursive(sftp, &entry.path(), &remote_child)).await?;
+        } else if file_type.is_file() {
+            let mut local = tokio::fs::File::open(entry.path()).await?;
+            let mut remote = sftp
+                .create(&remote_child)
+                .await
+                .map_err(|e| SftpError::Protocol(e.to_string()))?;
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                let n = local.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                remote.write_all(&buf[..n]).await?;
+                total += n as u64;
+            }
+            remote.flush().await?;
+        }
+    }
+    Ok(total)
+}
+
+async fn download_dir_recursive(
+    sftp: &SftpSession,
+    remote_dir: &str,
+    local_dir: &Path,
+) -> Result<u64> {
+    tokio::fs::create_dir_all(local_dir).await?;
+    let mut total = 0u64;
+    let children = sftp
+        .read_dir(remote_dir)
+        .await
+        .map_err(|e| SftpError::Protocol(e.to_string()))?;
+    for child in children {
+        let name = child.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let remote_child = if remote_dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{remote_dir}/{name}")
+        };
+        let local_child = local_dir.join(&name);
+        if child.metadata().is_dir() {
+            total += Box::pin(download_dir_recursive(sftp, &remote_child, &local_child)).await?;
+        } else {
+            let mut remote = sftp
+                .open(&remote_child)
+                .await
+                .map_err(|e| SftpError::Protocol(e.to_string()))?;
+            let mut local = tokio::fs::File::create(&local_child).await?;
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                let n = remote.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                local.write_all(&buf[..n]).await?;
+                total += n as u64;
+            }
+            local.flush().await?;
+        }
+    }
+    Ok(total)
 }
 
 async fn remove_recursive(sftp: &SftpSession, path: &str, is_dir: bool) -> Result<()> {
@@ -379,7 +588,7 @@ async fn connect_async(key: &SftpServerKey, auth: &SftpAuth) -> Result<ActiveSes
         .map_err(|e| SftpError::Protocol(e.to_string()))?;
 
     Ok(ActiveSession {
-        _handle: handle,
+        handle,
         sftp: Arc::new(sftp),
     })
 }

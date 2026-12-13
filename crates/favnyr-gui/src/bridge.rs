@@ -86,6 +86,7 @@ mod archive;
 mod bulk_rename;
 mod folder_stats;
 mod integrated_terminal;
+mod panel_tools;
 mod preview;
 mod properties;
 mod recovery;
@@ -4550,6 +4551,7 @@ pub fn install(window: &MainWindow, state: AppState) {
     }
     terminals::install(window, &state);
     integrated_terminal::connect(window, &state);
+    panel_tools::connect(window, &state);
 
     // ext: Copy path / Copy name -----
     {
@@ -4616,10 +4618,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             if paths.is_empty() {
                 return;
             }
+            let has_sftp = paths.iter().any(|p| favnyr_sftp::uri::is_sftp_path(p));
             // OS clipboard (Explorer / Wayland compositor) — best-effort.
-            let shared = clipboard::write_files(&paths, false)
-                .inspect_err(|err| debug!(error = %err, "clipboard write (copy) failed"))
-                .is_ok();
+            let shared = !has_sftp
+                && clipboard::write_files(&paths, false)
+                    .inspect_err(|err| debug!(error = %err, "clipboard write (copy) failed"))
+                    .is_ok();
             {
                 let mut clip = st.clipboard.borrow_mut();
                 clip.paths = paths;
@@ -4643,10 +4647,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             if paths.is_empty() {
                 return;
             }
+            let has_sftp = paths.iter().any(|p| favnyr_sftp::uri::is_sftp_path(p));
             // OS clipboard (Explorer / Wayland) — "cut" = move.
-            let shared = clipboard::write_files(&paths, true)
-                .inspect_err(|err| debug!(error = %err, "clipboard write (cut) failed"))
-                .is_ok();
+            let shared = !has_sftp
+                && clipboard::write_files(&paths, true)
+                    .inspect_err(|err| debug!(error = %err, "clipboard write (cut) failed"))
+                    .is_ok();
             {
                 let mut clip = st.clipboard.borrow_mut();
                 clip.paths = paths.clone();
@@ -4717,6 +4723,12 @@ pub fn install(window: &MainWindow, state: AppState) {
                 let mut clip = st.clipboard.borrow_mut();
                 clip.paths.clear();
                 clip.op = None;
+                return;
+            }
+            if favnyr_sftp::uri::is_sftp_path(&cur)
+                || paths.iter().any(|p| favnyr_sftp::uri::is_sftp_path(p))
+            {
+                begin_sftp_paste(&w, &st, op, cur, paths);
                 return;
             }
             begin_paste(&w, &st, op, cur, paths, None);
@@ -5786,6 +5798,13 @@ pub fn install(window: &MainWindow, state: AppState) {
                 w.set_delete_warning_open(true);
                 return;
             }
+            if paths.iter().any(|p| favnyr_sftp::uri::is_sftp_path(p)) {
+                *st.delete_pending.borrow_mut() = paths;
+                w.set_delete_warning_from_trash(false);
+                w.set_delete_warning_permanent(true);
+                w.set_delete_warning_open(true);
+                return;
+            }
             if cfg!(windows)
                 && paths
                     .iter()
@@ -5886,6 +5905,32 @@ pub fn install(window: &MainWindow, state: AppState) {
             let Some(w) = weak.upgrade() else { return };
             let paths = std::mem::take(&mut *st.delete_pending.borrow_mut());
             if paths.is_empty() {
+                return;
+            }
+            if paths.iter().any(|p| favnyr_sftp::uri::is_sftp_path(p)) {
+                let sftp = Arc::clone(&st.sftp);
+                let weak_ui = weak.clone();
+                std::thread::spawn(move || {
+                    let mut last_err: Option<String> = None;
+                    for p in paths {
+                        if let Some(raw) = p.to_str()
+                            && let Some(loc) = favnyr_sftp::parse_sftp_uri(raw)
+                        {
+                            let is_dir = sftp.is_dir(&loc).unwrap_or(false);
+                            if let Err(err) = sftp.remove(&loc, is_dir) {
+                                error!(error = %err, path = %loc.to_uri(), "SFTP remove failed");
+                                last_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(w) = weak_ui.upgrade() else { return };
+                        if let Some(msg) = last_err {
+                            notice(&w, msg, NoticeKind::Error);
+                        }
+                        w.invoke_refresh_all();
+                    });
+                });
                 return;
             }
             let lang = st.snapshot_config().language;
@@ -11627,6 +11672,9 @@ enum FavAction {
 /// Classifies a favorite target by what it is. `None` once it is gone, which
 /// includes a path that exists as neither, such as a dangling symlink.
 fn fav_action_for(path: PathBuf) -> Option<FavAction> {
+    if favnyr_sftp::uri::is_sftp_path(&path) {
+        return Some(FavAction::Enter(path));
+    }
     // A network server root is entered like a folder, its shares listed.
     if rfs::is_listable(&path) {
         return Some(FavAction::Enter(path));
@@ -11706,7 +11754,7 @@ fn favorite_path_is_directory(path: &Path) -> bool {
 /// A network server root (`\\HOST`) counts as an existing folder: Favnyr lists
 /// its shares, although the file system knows it as no directory at all.
 fn favorite_target_exists(path: &Path) -> bool {
-    rfs::is_listable(path) || path.exists()
+    favnyr_sftp::uri::is_sftp_path(path) || rfs::is_listable(path) || path.exists()
 }
 
 /// Inserts validated targets in order, ignoring paths already in the container.
@@ -13661,6 +13709,141 @@ fn advance_paste(window: &MainWindow, state: &AppState) {
 /// Starts a paste operation (`op`) from `sources` to `dst_dir`:
 /// splits into `resolved` (no conflict) / `pending` (conflict → popup), then
 /// `advance_paste`. Shared by paste (clipboard) and drag'n'drop.
+fn begin_sftp_paste(
+    window: &MainWindow,
+    state: &AppState,
+    op: ClipOp,
+    dest_dir: PathBuf,
+    sources: Vec<PathBuf>,
+) {
+    let sftp = Arc::clone(&state.sftp);
+    let weak = window.as_weak();
+    let is_cut = matches!(op, ClipOp::Cut);
+    if is_cut {
+        clear_cut_marks(&state.active_rows_model());
+        let mut clip = state.clipboard.borrow_mut();
+        clip.paths.clear();
+        clip.op = None;
+    }
+
+    notice(window, "SFTP transfer started…", NoticeKind::Preview);
+
+    std::thread::spawn(move || {
+        let dest_sftp = dest_dir.to_str().and_then(favnyr_sftp::parse_sftp_uri);
+        let mut last_err: Option<String> = None;
+        let mut transferred = 0usize;
+
+        for src in sources {
+            let src_sftp = src.to_str().and_then(favnyr_sftp::parse_sftp_uri);
+            let res: Result<(), String> = match (src_sftp, dest_sftp.as_ref()) {
+                (None, Some(target_dir)) => {
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "item".into());
+                    let target_loc = target_dir.join(&name);
+                    let transfer = if src.is_dir() {
+                        sftp.upload_dir(&src, &target_loc)
+                    } else {
+                        sftp.upload_file(&src, &target_loc, |_| {})
+                    };
+                    match transfer {
+                        Ok(_) => {
+                            if is_cut {
+                                let _ = if src.is_dir() {
+                                    std::fs::remove_dir_all(&src)
+                                } else {
+                                    std::fs::remove_file(&src)
+                                };
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                (Some(src_loc), None) => {
+                    let name = src_loc.file_name().unwrap_or("item");
+                    let target_path = dest_dir.join(name);
+                    let is_dir = sftp.is_dir(&src_loc).unwrap_or(false);
+                    let transfer = if is_dir {
+                        sftp.download_dir(&src_loc, &target_path)
+                    } else {
+                        sftp.download_file(&src_loc, &target_path, |_| {})
+                    };
+                    match transfer {
+                        Ok(_) => {
+                            if is_cut {
+                                let _ = sftp.remove(&src_loc, is_dir);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                (Some(src_loc), Some(target_dir)) => {
+                    let name = src_loc.file_name().unwrap_or("item");
+                    let target_loc = target_dir.join(name);
+                    if is_cut
+                        && src_loc.server_key(&favnyr_sftp::SftpManager::default_username())
+                            == target_loc.server_key(&favnyr_sftp::SftpManager::default_username())
+                    {
+                        sftp.rename(&src_loc, &target_loc)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        let tmp = std::env::temp_dir().join("favnyr-sftp-xfer").join(name);
+                        let is_dir = sftp.is_dir(&src_loc).unwrap_or(false);
+                        let step = if is_dir {
+                            sftp.download_dir(&src_loc, &tmp)
+                                .and_then(|_| sftp.upload_dir(&tmp, &target_loc))
+                        } else {
+                            let _ = tmp.parent().map(std::fs::create_dir_all);
+                            sftp.download_file(&src_loc, &tmp, |_| {})
+                                .and_then(|_| sftp.upload_file(&tmp, &target_loc, |_| {}))
+                        };
+                        let _ = if is_dir {
+                            std::fs::remove_dir_all(&tmp)
+                        } else {
+                            std::fs::remove_file(&tmp)
+                        };
+                        match step {
+                            Ok(_) => {
+                                if is_cut {
+                                    let _ = sftp.remove(&src_loc, is_dir);
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                }
+                (None, None) => Ok(()),
+            };
+
+            match res {
+                Ok(()) => transferred += 1,
+                Err(err) => {
+                    error!(error = %err, "SFTP transfer failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if let Some(err) = last_err {
+                notice(&w, err, NoticeKind::Error);
+            } else if transferred > 0 {
+                notice(
+                    &w,
+                    format!("SFTP transferred {transferred} item(s)"),
+                    NoticeKind::Success,
+                );
+            }
+            w.invoke_refresh_all();
+        });
+    });
+}
+
 fn begin_paste(
     window: &MainWindow,
     state: &AppState,

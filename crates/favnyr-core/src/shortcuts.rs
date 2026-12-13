@@ -313,6 +313,16 @@ pub const ACTIONS: &[ActionDef] = &[
         default: "Ctrl+`",
     },
     ActionDef {
+        id: "search-content",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+Shift+F",
+    },
+    ActionDef {
+        id: "compare-panels",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+Shift+D",
+    },
+    ActionDef {
         id: "properties",
         group: ActionGroup::FileOps,
         default: "Alt+Enter",

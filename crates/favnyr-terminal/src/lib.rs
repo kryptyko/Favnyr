@@ -30,12 +30,25 @@ pub struct TerminalSnapshot {
     pub alive: bool,
 }
 
+pub type WriteCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+pub type ResizeCallback = Arc<dyn Fn(u16, u16) + Send + Sync>;
+
+enum Backend {
+    LocalPty {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    },
+    External {
+        on_write: WriteCallback,
+        on_resize: ResizeCallback,
+    },
+}
+
 pub struct TerminalSession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    backend: Backend,
     parser: Arc<Mutex<vt100::Parser>>,
     alive: Arc<AtomicBool>,
-    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
 impl TerminalSession {
@@ -122,23 +135,63 @@ impl TerminalSession {
             .map_err(|e| TerminalError::Pty(e.to_string()))?;
 
         Ok(Self {
-            master: Mutex::new(pair.master),
-            writer,
+            backend: Backend::LocalPty {
+                master: Mutex::new(pair.master),
+                writer,
+                child: Mutex::new(child),
+            },
             parser,
             alive,
-            child: Mutex::new(child),
         })
+    }
+
+    /// Creates a terminal session backed by an external byte stream (e.g. an SSH shell).
+    pub fn from_external(
+        cols: u16,
+        rows: u16,
+        on_write: WriteCallback,
+        on_resize: ResizeCallback,
+    ) -> Self {
+        let cols = cols.max(20);
+        let rows = rows.max(5);
+        let nz_rows = NonZeroU16::new(rows).unwrap();
+        let nz_cols = NonZeroU16::new(cols).unwrap();
+        Self {
+            backend: Backend::External {
+                on_write,
+                on_resize,
+            },
+            parser: Arc::new(Mutex::new(vt100::Parser::new(nz_rows, nz_cols, 1000))),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn feed_output(&self, bytes: &[u8]) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.process(bytes);
+        }
+    }
+
+    pub fn mark_exited(&self) {
+        self.alive.store(false, Ordering::SeqCst);
     }
 
     pub fn write_bytes(&self, data: &[u8]) {
         if !self.alive.load(Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut w) = self.writer.lock() {
-            if let Err(err) = w.write_all(data) {
-                warn!(error = %err, "PTY write failed");
+        match &self.backend {
+            Backend::LocalPty { writer, .. } => {
+                if let Ok(mut w) = writer.lock() {
+                    if let Err(err) = w.write_all(data) {
+                        warn!(error = %err, "PTY write failed");
+                    }
+                    let _ = w.flush();
+                }
             }
-            let _ = w.flush();
+            Backend::External { on_write, .. } => {
+                on_write(data);
+            }
         }
     }
 
@@ -154,15 +207,22 @@ impl TerminalSession {
     pub fn resize(&self, cols: u16, rows: u16) {
         let cols = cols.max(20);
         let rows = rows.max(5);
-        if let Ok(master) = self.master.lock()
-            && let Err(err) = master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-        {
-            error!(error = %err, "PTY resize failed");
+        match &self.backend {
+            Backend::LocalPty { master, .. } => {
+                if let Ok(m) = master.lock()
+                    && let Err(err) = m.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                {
+                    error!(error = %err, "PTY resize failed");
+                }
+            }
+            Backend::External { on_resize, .. } => {
+                on_resize(cols, rows);
+            }
         }
         if let Ok(mut p) = self.parser.lock() {
             let nz_rows = NonZeroU16::new(rows).unwrap();
@@ -206,7 +266,9 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
+        if let Backend::LocalPty { child, .. } = &self.backend
+            && let Ok(mut child) = child.lock()
+        {
             let _ = child.kill();
         }
     }

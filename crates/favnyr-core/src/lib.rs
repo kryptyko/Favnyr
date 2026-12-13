@@ -10,6 +10,7 @@ pub mod bulk_rename;
 pub mod checksum;
 pub mod columns;
 pub mod config;
+pub mod content_search;
 pub mod eject;
 pub mod error;
 pub mod favorites;

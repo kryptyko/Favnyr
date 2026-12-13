@@ -1,0 +1,152 @@
+// Modal dialog for searching text inside files of the active folder.
+import { VerticalBox, HorizontalBox, ScrollView } from "std-widgets.slint";
+import { Button } from "widgets.slint";
+import { EditLineEdit } from "controls.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+
+export struct ContentSearchHit {
+    path: string,
+    rel-path: string,
+    line-no: int,
+    preview: string,
+}
+
+export component ContentSearchDialog inherits Rectangle {
+    in-out property <string> query;
+    in property <[ContentSearchHit]> hits;
+    in property <bool> searching;
+    in-out property <bool> focus-armed;
+    in property <bool> exit-warning-open;
+    callback search-requested(string);
+    callback hit-activated(string);
+    callback cancelled();
+
+    width: 640px;
+    height: 460px;
+    background: Theme.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    drop-shadow-offset-y: 6px;
+
+    Timer {
+        interval: 1ms;
+        running: root.focus-armed && !root.exit-warning-open;
+        triggered => {
+            query-edit.focus();
+            root.focus-armed = false;
+        }
+    }
+
+    FocusScope {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if !root.exit-warning-open && event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalBox {
+            padding: 18px;
+            spacing: 10px;
+
+            Text {
+                text: "Search inside files";
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.foreground;
+            }
+
+            HorizontalBox {
+                padding: 0px;
+                spacing: 8px;
+                query-edit := EditLineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Text to find in folder…";
+                    text <=> root.query;
+                    accepted(t) => { root.search-requested(t); }
+                }
+                Button {
+                    text: root.searching ? "…" : "Search";
+                    primary: true;
+                    enabled: !root.searching && root.query != "";
+                    clicked => { root.search-requested(root.query); }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Tokens.trough;
+                clip: true;
+
+                if root.hits.length == 0 : Text {
+                    text: root.searching ? "Searching…" : "No matches yet";
+                    color: Theme.foreground.with-alpha(0.55);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        for hit in root.hits : Rectangle {
+                            height: 44px;
+                            border-radius: 4px;
+                            background: row-touch.has-hover ? Theme.foreground.with-alpha(0.08) : transparent;
+                            row-touch := TouchArea {
+                                clicked => { root.hit-activated(hit.path); }
+                            }
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                spacing: 2px;
+                                Text {
+                                    text: hit.rel-path + ":" + hit.line-no;
+                                    color: Theme.foreground;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: hit.preview;
+                                    color: Theme.foreground.with-alpha(0.75);
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalBox {
+                padding: 0px;
+                Text {
+                    text: root.hits.length + " match(es)";
+                    color: Theme.foreground.with-alpha(0.6);
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Strings.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+            }
+        }
+    }
+}
