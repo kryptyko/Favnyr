@@ -13,8 +13,13 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -209,9 +214,6 @@ jobs:
     name: Publish release
     needs: [linux, windows, rpm]
     runs-on: ubuntu-latest
-    # A release is created for a version tag and nothing else. Without this,
-    # a manual run on a branch would publish a release named after that branch.
-    if: startsWith(github.ref, 'refs/tags/v')
     # Only what the release needs. `id-token` lets GitHub mint the short-lived
     # identity the attestation is signed with, and `attestations` lets it be
     # recorded. Declaring any permission sets the others to none, so the three
@@ -263,19 +265,46 @@ jobs:
             dist/*.deb
             dist/*.rpm
 
-      - name: Create the release
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --repo "${{ github.repository }}" \
-            --title "${{ github.ref_name }}" \
-            --generate-notes \
-            dist/favnyr-linux-x86_64.tar.gz \
-            dist/favnyr-windows-x86_64.exe \
-            dist/favnyr-windows-x86_64-setup.exe \
-            dist/*.deb \
-            dist/*.rpm
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            gh release create "${{ github.ref_name }}" \
+              --repo "${{ github.repository }}" \
+              --title "${{ github.ref_name }}" \
+              --generate-notes \
+              dist/favnyr-linux-x86_64.tar.gz \
+              dist/favnyr-windows-x86_64.exe \
+              dist/favnyr-windows-x86_64-setup.exe \
+              dist/*.deb \
+              dist/*.rpm
+          else
+            if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload latest \
+                --repo "${{ github.repository }}" \
+                --clobber \
+                dist/favnyr-linux-x86_64.tar.gz \
+                dist/favnyr-windows-x86_64.exe \
+                dist/favnyr-windows-x86_64-setup.exe \
+                dist/*.deb \
+                dist/*.rpm
+              gh release edit latest \
+                --repo "${{ github.repository }}" \
+                --title "Latest (${{ github.sha }})"
+            else
+              gh release create latest \
+                --repo "${{ github.repository }}" \
+                --target "${{ github.sha }}" \
+                --title "Latest (${{ github.sha }})" \
+                --notes "Automatic build from main (${{ github.sha }})" \
+                dist/favnyr-linux-x86_64.tar.gz \
+                dist/favnyr-windows-x86_64.exe \
+                dist/favnyr-windows-x86_64-setup.exe \
+                dist/*.deb \
+                dist/*.rpm
+            fi
+          fi
 
   # Prints the two values the Nix recipe needs for this release, and stops
   # there. Editing `packaging/nix/package.nix` is two lines of typing : what is
